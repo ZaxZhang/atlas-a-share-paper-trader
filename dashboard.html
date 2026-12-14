@@ -226,6 +226,18 @@ dialog#settings-dialog{width:min(460px,calc(100% - 24px))}
 .research-card select{display:block;width:100%;margin-top:4px}
 #analysis-status:not(:empty){margin-top:8px;padding:6px 8px;border-radius:9px;background:#f1f5fb}
 @media(max-width:700px){.trade-columns{grid-template-columns:1fr}#view-trade .page-heading{align-items:flex-start}.trade-quote{width:100%}}
+.trade-columns{grid-template-columns:minmax(0,1.7fr) minmax(0,1fr) minmax(0,1.05fr);align-items:start}
+.trade-chart{margin:0;min-width:0}#trade-chart{display:block;width:100%;height:315px}
+#trade-depth table{width:100%}#trade-depth td,#trade-depth th{padding:6px 7px}#trade-depth tbody tr:nth-child(even){background:#f7f9fc}
+#trade-depth:not(:empty){margin-bottom:12px}#order-estimate:empty{display:none}
+#order-estimate{padding:6px 10px;border-radius:12px;background:#f6f8fb}#order-estimate div:last-child{border:0}
+@media(max-width:1050px){.trade-columns{grid-template-columns:repeat(2,minmax(0,1fr))}.trade-chart{grid-column:1 / -1}}
+@media(max-width:700px){.trade-columns{grid-template-columns:1fr}}
+.pulse-panel .section-head{margin-top:0}
+.pulse-boards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:16px}
+.pulse-boards section{border:1px solid var(--line);border-radius:16px;padding:14px;min-width:0}
+.pulse-boards button{margin:0;padding:4px 0;text-align:left}
+@media(max-width:760px){.pulse-boards{grid-template-columns:1fr}}
 </style>
 <header class="shell">
   <div class="top">
@@ -269,6 +281,16 @@ dialog#settings-dialog{width:min(460px,calc(100% - 24px))}
     <canvas id="index-chart" role="img" aria-label="证券分时走势"></canvas>
     <p id="chart-readout">等待分时数据</p>
   </article>
+  <section class="panel pulse-panel" aria-labelledby="pulse-title">
+    <div class="section-head"><h2 id="pulse-title">市场温度与风口</h2><p id="pulse-source" role="status"></p></div>
+    <div id="pulse-cards" class="grid"></div>
+    <p class="meta">温度为涨停数占涨跌停合计的比例，只衡量涨跌停情绪。</p>
+    <div class="pulse-boards">
+      <section><h3>涨停板</h3><div id="pulse-up"></div></section>
+      <section><h3>跌停板</h3><div id="pulse-down"></div></section>
+      <section><h3>板块风口</h3><div id="pulse-themes"></div></section>
+    </div>
+  </section>
   <section aria-label="观察标的">
     <div class="section-head"><h2>观察标的</h2><p>点击卡片带入模拟委托</p></div>
     <div class="grid" id="stock-cards"></div>
@@ -304,23 +326,40 @@ dialog#settings-dialog{width:min(460px,calc(100% - 24px))}
     <div id="trade-favorites" aria-label="自选股票"></div>
   </section>
   <div class="split trade-columns">
+    <article class="chart-panel trade-chart">
+      <h2>标的分时</h2>
+      <canvas id="trade-chart" role="img" aria-label="委托标的分时走势图"></canvas>
+      <p id="trade-chart-status" role="status">等待分时行情</p>
+      <p>B 买入 · S 卖出</p>
+    </article>
     <article class="panel trade-book">
-      <h2>盘口</h2>
+      <h2>五档盘口</h2>
+      <div id="trade-depth" class="table-wrap"></div>
       <dl class="book" id="book"></dl>
       <p class="meta" id="book-source"></p>
     </article>
     <article class="panel trade-ticket">
       <h2>模拟委托</h2>
+      <p id="trade-balances" class="meta" role="status"></p>
       <form id="trade">
         <label class="ticket-wide">标的 <select id="symbol"></select></label>
         <label>方向 <select id="side"><option value="buy">买入</option><option value="sell">卖出</option></select></label>
         <label>股数 <input id="qty" type="number" min="100" step="100" value="100" required></label>
+        <label class="ticket-wide">保护限价（元，可选）
+          <input id="limit-price" type="number" inputmode="decimal" min="0.01" max="1000000" step="0.01"
+                 placeholder="买入最高价 / 卖出最低价">
+        </label>
         <label class="ticket-wide">判断依据 <input id="why" minlength="4" maxlength="500" required placeholder="记录证据、假设与失效条件"></label>
+        <dl id="order-estimate" class="book ticket-wide" aria-label="模拟委托估算"></dl>
         <button type="submit" id="send" class="action" disabled>提交模拟委托</button>
       </form>
       <p id="message" role="status"></p>
     </article>
   </div>
+  <section class="panel" aria-labelledby="trade-fills-title">
+    <h2 id="trade-fills-title">当前标的模拟成交</h2>
+    <div id="trade-fills" class="table-wrap"></div>
+  </section>
 </section>
 <section class="workspace" id="view-account" role="tabpanel" aria-labelledby="tab-account" hidden>
   <div class="page-heading">
@@ -352,6 +391,7 @@ dialog#settings-dialog{width:min(460px,calc(100% - 24px))}
     <article id="stock-detail" hidden aria-label="个股详情">
       <h2 id="stock-title"></h2>
       <p id="stock-quote" role="status"></p>
+      <p id="stock-flow" class="meta" role="status"></p>
       <button type="button" id="watch-toggle" class="soft-button" disabled>加入自选</button>
       <button type="button" id="stock-trade" class="primary-button" disabled>模拟委托</button>
       <div class="stock-layout">
@@ -524,8 +564,9 @@ function slotOf(text){
   return 120 + (minutes - 13 * 60);
 }
 
-function drawChart(){
-  const canvas = $('index-chart');
+function drawChart(){ drawIntraday($('index-chart'), state.chart); }
+
+function drawIntraday(canvas, data, fills = []){
   if (!canvas) return;
   const width = Math.round(canvas.clientWidth), height = Math.round(canvas.clientHeight);
   if (!width || !height) return;
@@ -535,7 +576,6 @@ function drawChart(){
   const context = canvas.getContext('2d');
   context.setTransform(ratio, 0, 0, ratio, 0, 0);
   context.clearRect(0, 0, width, height);
-  const data = state.chart;
   if (!data || !data.points.length) return;
 
   const pad = {left:8, right:64, top:18, bottom:26};
@@ -544,6 +584,8 @@ function drawChart(){
   const previous = data.previous;
   let low = previous, high = previous;
   for (const [, price] of data.points){ low = Math.min(low, price); high = Math.max(high, price); }
+  const markers = fills.filter(fill => fill.day.replaceAll('-', '') === data.date);
+  for (const fill of markers){ low = Math.min(low, fill.price); high = Math.max(high, fill.price); }
   const span = Math.max(high - low, previous * 0.004);
   low -= span * 0.15; high += span * 0.15;
   const x = slot => pad.left + (slot / 240) * plotWidth;
@@ -609,6 +651,20 @@ function drawChart(){
   context.arc(x(lastSlot), lastY, 2.6, 0, Math.PI * 2);
   context.fillStyle = stroke;
   context.fill();
+
+  for (const fill of markers){
+    const minute = fill.stamp.slice(11,16).replace(':', '');
+    const px = x(slotOf(minute)), py = y(fill.price);
+    const buying = fill.side === 'buy';
+    context.beginPath();
+    context.arc(px, py, 8, 0, Math.PI * 2);
+    context.fillStyle = buying ? '#a52c39' : '#106963';
+    context.fill();
+    context.textAlign = 'center';
+    context.textBaseline = 'middle';
+    context.fillStyle = '#fff';
+    context.fillText(buying ? 'B' : 'S', px, py);
+  }
 
   context.fillStyle = '#8b93a4';
   context.textBaseline = 'top';
@@ -1015,6 +1071,81 @@ $('stock-history').onpointermove = event => {
   describeCandle(rows[index]);
 };
 
+const expandedPools = new Set();
+
+function renderLimitPool(id, pool){
+  const target = $(id);
+  target.replaceChildren();
+  if (!pool || !pool.rows.length) {
+    target.textContent = !pool ? '数据暂不可用' : pool.count === 0 ? '当日暂无' : '名单暂不可用';
+    return;
+  }
+  const expanded = expandedPools.has(id);
+  const visible = expanded ? pool.rows : pool.rows.slice(0, 10);
+  const grid = table([['标的'], ['连板天数', 'num']], visible.map(row => [
+    [row.name], [row.streak ?? '—', 'num']
+  ]));
+  visible.forEach((stock, index) => {
+    const button = node('button', 'link-button', stock.name + ' · ' + stock.symbol.slice(2));
+    button.type = 'button';
+    button.onclick = () => openStock(stock);
+    grid.tBodies[0].rows[index].cells[0].replaceChildren(button);
+  });
+  target.append(grid);
+  if (pool.count > visible.length) target.append(node('p', 'meta', '已显示 ' + visible.length + ' / ' + pool.count + ' 只'));
+  if (pool.rows.length > 10) {
+    const toggle = node('button', 'link-button', expanded ? '收起名单' : '展开名单');
+    toggle.type = 'button';
+    toggle.setAttribute('aria-expanded', String(expanded));
+    toggle.onclick = () => {
+      if (expanded) expandedPools.delete(id);
+      else expandedPools.add(id);
+      renderLimitPool(id, pool);
+      target.querySelector('button[aria-expanded]')?.focus();
+    };
+    target.append(toggle);
+  }
+}
+
+let pulseBusy = false;
+async function refreshPulse(){
+  if (pulseBusy) return;
+  pulseBusy = true;
+  try {
+    const data = await api('market-pulse');
+    const heat = data.heat;
+    const mood = heat == null ? '数据不足' : heat >= 65 ? '偏热' : heat <= 35 ? '偏冷' : '均衡';
+    $('pulse-source').textContent = data.source + ' · ' + formatDay(data.date) + ' · 获取于 ' + timeText(data.fetched_at);
+    $('pulse-cards').replaceChildren(metricCard('市场温度', heat == null ? '—' : heat + ' / 100'),
+      metricCard('涨跌停情绪', mood), metricCard('涨停家数', data.up?.count ?? '—', 'up'),
+      metricCard('跌停家数', data.down?.count ?? '—', 'down'));
+    renderLimitPool('pulse-up', data.up);
+    renderLimitPool('pulse-down', data.down);
+    const themes = $('pulse-themes');
+    themes.replaceChildren(data.themes.length
+      ? table([['行业'], ['涨停家数', 'num']], data.themes.map(([name,count]) => [[name],[count,'num']]))
+      : node('p','empty','暂无完整涨停池可统计'));
+  } catch (error) {
+    $('pulse-source').textContent = error.message;
+  } finally {
+    pulseBusy = false;
+  }
+}
+
+async function refreshStockFlow(symbol){
+  const label = $('stock-flow');
+  label.textContent = '正在读取主力资金';
+  try {
+    const result = await api('stock/' + symbol + '/money-flow');
+    if (detailSymbol !== symbol) return;
+    label.textContent = result.data
+      ? '主力净额 ' + signed(result.data.net_yuan * 100) + ' · 东方财富估算 · 来源未提供时间'
+      : '主力净额暂不可用';
+  } catch (error) {
+    if (detailSymbol === symbol) label.textContent = error.message;
+  }
+}
+
 async function openStock(match){
   if (!$('stock-dialog').open) $('stock-dialog').showModal();
   selectIndex(match.symbol);
@@ -1023,6 +1154,7 @@ async function openStock(match){
   $('analysis-status').textContent = '';
   refreshPeers(match.symbol);
   detailSymbol = match.symbol;
+  refreshStockFlow(match.symbol);
   updateWatchButton();
   refreshStockHistory();
   $('stock-title').textContent = match.name + ' · ' + match.symbol.slice(2);
@@ -1099,13 +1231,117 @@ function bookRow(label, value){
 
 function resetOrder(){ state.orderId = crypto.randomUUID(); }
 
+let tradeQuote = null;
+let tradeSeries = null;
+let tradeChartVersion = 0;
+let feeSchedule = null;
+
+let tradeLedger = null;
+let tradeLedgerVersion = 0;
+
+function drawTradeChart(){
+  drawIntraday($('trade-chart'), tradeSeries,
+    tradeLedger?.symbol === tradeSeries?.code ? tradeLedger?.fills : []);
+}
+
+async function refreshTradeLedger(symbol){
+  const version = ++tradeLedgerVersion;
+  const balances = $('trade-balances');
+  const fills = $('trade-fills');
+  if (tradeLedger?.symbol !== symbol) {
+    balances.textContent = '正在读取账户';
+    fills.replaceChildren();
+  }
+  try {
+    const data = await api('trade-state/' + symbol);
+    if (version !== tradeLedgerVersion || symbol !== $('symbol').value) return;
+    tradeLedger = {...data, symbol};
+    balances.textContent = '可用 ' + money(data.cash) + ' · 持仓 ' + data.qty + ' 股 · T+1 可卖 ' + data.sellable + ' 股';
+    fills.replaceChildren(data.fills.length ? table(
+      [['成交时间'], ['方向'], ['数量', 'num'], ['成交价', 'num'], ['费用', 'num'], ['依据']],
+      data.fills.map(fill => [[fill.stamp.slice(0,19).replace('T',' ')],
+        [fill.side === 'buy' ? '买入' : '卖出'], [fill.qty, 'num'], [money(fill.price), 'num'],
+        [money(fill.fee), 'num'], [fill.evidence, 'wrap']])
+    ) : node('p', 'empty', '该标的暂无模拟成交'));
+  } catch (error) {
+    if (version !== tradeLedgerVersion || symbol !== $('symbol').value) return;
+    tradeLedger = null;
+    balances.textContent = error.message;
+    fills.replaceChildren();
+  }
+  drawTradeChart();
+}
+
+async function refreshTradeChart(symbol){
+  const version = ++tradeChartVersion;
+  if (tradeSeries?.code !== symbol) {
+    tradeSeries = null;
+    drawIntraday($('trade-chart'), null);
+    $('trade-chart-status').textContent = '正在加载分时';
+  }
+  try {
+    const series = await api('chart/' + symbol);
+    if (version !== tradeChartVersion || symbol !== $('symbol').value) return;
+    tradeSeries = series;
+    $('trade-chart-status').textContent = series.name + ' · ' + formatDay(series.date) + ' · ' + series.source;
+  } catch (error) {
+    if (version !== tradeChartVersion || symbol !== $('symbol').value) return;
+    tradeSeries = null;
+    $('trade-chart-status').textContent = error.message;
+  }
+  drawTradeChart();
+}
+
+function renderDepth(depth){
+  const wrap = $('trade-depth');
+  if (!depth) { wrap.replaceChildren(); return; }
+  const rows = [];
+  for (const [levels, label, color, order] of [
+    [depth.asks, '卖', 'up', [4,3,2,1,0]], [depth.bids, '买', 'down', [0,1,2,3,4]]
+  ]) for (const index of order){
+    const level = levels[index];
+    rows.push([[label + (index + 1), color], [level ? points(level.price) : '—', 'num'],
+      [level ? level.shares.toLocaleString('zh-CN') : '—', 'num']]);
+  }
+  wrap.replaceChildren(table([['档位'], ['价格', 'num'], ['股数', 'num']], rows));
+}
+
+function updateOrderEstimate(){
+  const wrap = $('order-estimate');
+  const q = tradeQuote;
+  const qty = Number($('qty').value);
+  const buying = $('side').value === 'buy';
+  const price = buying ? q?.ask : q?.bid;
+  if (!feeSchedule || q?.symbol !== $('symbol').value || !(price > 0) ||
+      !Number.isInteger(qty) || qty < 100 || qty > 100000 || qty % 100) {
+    wrap.replaceChildren();
+    return;
+  }
+  const gross = qty * price;
+  const fee = Math.max(feeSchedule.minimum_cents, Math.round(gross * feeSchedule.commission_bps / 10000))
+    + Math.round(gross * feeSchedule.transfer_ppm / 1000000)
+    + (buying ? 0 : Math.round(gross * feeSchedule.sell_tax_bps / 10000));
+  const limit = $('limit-price').valueAsNumber;
+  const blocked = Number.isFinite(limit) && (buying ? price > Math.round(limit * 100) : price < Math.round(limit * 100));
+  if (blocked) {
+    wrap.replaceChildren(bookRow('限价状态', '当前对手价未达到限价'));
+    return;
+  }
+  wrap.replaceChildren(bookRow('参考成交额', money(gross)), bookRow('预计费用', money(fee)),
+    bookRow(buying ? '预计支出' : '预计净收入', money(buying ? gross + fee : gross - fee)));
+}
+
 async function refreshQuote(){
   const select = $('symbol');
   const symbol = select.value;
   if (!symbol) return;
+  refreshTradeChart(symbol);
+  refreshTradeLedger(symbol);
   try {
     const quote = await api('quote/' + symbol);
     if (symbol !== select.value) return;
+    tradeQuote = quote;
+    renderDepth(quote.depth);
     state.blocked = Boolean(quote.reason);
     const delta = quote.price - quote.previous;
     const option = select.selectedOptions[0];
@@ -1125,6 +1361,9 @@ async function refreshQuote(){
     );
     $('book-source').textContent = quote.source + ' · 报价超过 20 秒或盘口不足时禁止撮合';
   } catch (error) {
+    if (symbol !== select.value) return;
+    tradeQuote = null;
+    renderDepth(null);
     state.blocked = true;
     $('trade-price').textContent = '—';
     $('trade-delta').textContent = '';
@@ -1133,6 +1372,7 @@ async function refreshQuote(){
     $('book').replaceChildren();
     $('book-source').textContent = '';
   }
+  updateOrderEstimate();
   $('send').disabled = state.blocked || state.pending;
 }
 
@@ -1264,7 +1504,7 @@ function activateView(name, {focus = false, updateUrl = false} = {}){
   }
   if (updateUrl && location.hash !== '#' + target) history.pushState(null, '', '#' + target);
   if (changed) window.scrollTo({top:0});
-  if (target === 'home') { refreshBoard(); refreshChart(); refreshNews(); }
+  if (target === 'home') { refreshBoard(); refreshChart(); refreshNews(); refreshPulse(); }
   else if (target === 'trade') {
     refreshBoard();
     refreshTradeSymbols().then(refreshQuote).catch(error => $('trade-status').textContent = error.message);
@@ -1286,6 +1526,7 @@ for (const tab of document.querySelectorAll('.tabs [role=tab]')){
 }
 window.addEventListener('hashchange', () => activateView(location.hash.slice(1)));
 window.addEventListener('resize', drawChart);
+window.addEventListener('resize', drawTradeChart);
 
 $('news-more').addEventListener('click', () => { state.expanded = true; renderNews(); });
 $('symbol').addEventListener('change', () => {
@@ -1293,6 +1534,7 @@ $('symbol').addEventListener('change', () => {
   renderTradeFavorites(); refreshQuote();
 });
 $('trade').addEventListener('input', resetOrder);
+$('trade').addEventListener('input', updateOrderEstimate);
 $('trade').addEventListener('submit', async event => {
   event.preventDefault();
   if (state.pending || state.blocked) return;
@@ -1301,7 +1543,8 @@ $('trade').addEventListener('submit', async event => {
   try {
     await api('order', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({
       id:state.orderId, symbol:$('symbol').value, side:$('side').value,
-      qty:Number($('qty').value), evidence:$('why').value
+      qty:Number($('qty').value), evidence:$('why').value,
+      limit_cents:$('limit-price').value ? Math.round(Number($('limit-price').value) * 100) : null
     })});
     $('message').textContent = '已按一档对手价模拟成交，可在“账户复盘”查看。';
     state.orderId = crypto.randomUUID();
@@ -1315,6 +1558,7 @@ $('trade').addEventListener('submit', async event => {
 
 async function refreshTradeSymbols(preferred){
   const data = await api('market');
+  feeSchedule = data.fees;
   const select = $('symbol');
   const previous = select.value;
   const target = preferred || previous;
@@ -1352,6 +1596,7 @@ setInterval(() => {
   refreshChart();
   refreshNews();
   refreshWatchQuotes();
+  refreshPulse();
 }, 30000);
 </script>
 </html>

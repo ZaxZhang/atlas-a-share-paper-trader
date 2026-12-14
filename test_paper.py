@@ -54,3 +54,24 @@ class TradingTests(unittest.TestCase):
             sell = order.model_copy(update={"id": uuid4(), "side": "sell"})
             atlas.fill(sell, quote, check_universe=True)
             self.assertNotIn(order.symbol, atlas.market()["stocks"])
+
+    def test_protection_limit_and_trade_state(self):
+        stamp = datetime(2026, 12, 10, 10, tzinfo=atlas.CN)
+        quote = dict(time=stamp.isoformat(), bid=999, ask=1000, bid_size=1000, ask_size=1000)
+        order = atlas.Order(id=uuid4(), symbol="sh600036", side="buy", qty=100,
+                            evidence="test evidence", limit_cents=999)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            atlas, "DB", Path(tmp) / "ledger.db"
+        ), patch.object(atlas, "now", return_value=stamp):
+            with self.assertRaises(HTTPException):
+                atlas.fill(order, quote)
+            self.assertEqual(atlas.trade_state(order.symbol)["fills"], [])
+            accepted = order.model_copy(update={"limit_cents": 1000})
+            self.assertEqual(atlas.fill(accepted, quote), atlas.fill(accepted, quote))
+            with self.assertRaises(HTTPException):
+                atlas.fill(order, quote)
+            state = atlas.trade_state(order.symbol)
+            self.assertEqual(state["qty"], 100)
+            self.assertEqual(state["sellable"], 0)
+            self.assertEqual(state["fills"][0]["price"], 1000)
+            self.assertLess(state["cash"], atlas.INITIAL)

@@ -4,6 +4,9 @@
 """
 
 import asyncio
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+import math
 import json
 import re
 import sqlite3
@@ -121,6 +124,20 @@ def search(q: str):
     return [{"symbol": symbol, "name": name} for symbol, name in results.items()]
 
 
+PAPER_FEES = {"commission_bps": 3, "minimum_cents": 500, "transfer_ppm": 10, "sell_tax_bps": 5}
+
+
+def depth_levels(fields, start):
+    levels = []
+    for index in range(start, start + 10, 2):
+        try:
+            price, shares = cents(fields[index]), int(fields[index + 1]) * 100
+        except (ArithmeticError, ValueError, IndexError):
+            price, shares = 0, 0
+        levels.append({"price": price, "shares": shares} if price > 0 and shares > 0 else None)
+    return levels
+
+
 def quote(symbol, *, details=False):
     if not (stock_code(symbol) if details else symbol in STOCKS):
         raise HTTPException(422, "股票不在观察池")
@@ -135,6 +152,7 @@ def quote(symbol, *, details=False):
                  ask=cents(f[19]), bid_size=int(f[10])*100, ask_size=int(f[20])*100,
                  time=datetime.strptime(f[30], "%Y%m%d%H%M%S").replace(tzinfo=CN).isoformat(),
                  source="腾讯行情")
+        q["depth"] = {"bids": depth_levels(f, 9), "asks": depth_levels(f, 19)}
         q["reason"] = gate(q, now())
         return q
     except (httpx.HTTPError, ArithmeticError, ValueError, IndexError):
@@ -284,6 +302,8 @@ def connect():
     db.execute("""CREATE TABLE IF NOT EXISTS fills
         (id TEXT PRIMARY KEY, symbol TEXT, side TEXT, qty INTEGER, price INTEGER,
          fee INTEGER, cash_delta INTEGER, day TEXT, stamp TEXT, evidence TEXT, quote_time TEXT)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS fill_limits (
+        fill_id TEXT PRIMARY KEY, limit_cents INTEGER NOT NULL)""")
     db.execute("CREATE TABLE IF NOT EXISTS watchlist (symbol TEXT PRIMARY KEY, name TEXT NOT NULL)")
     return db
 
@@ -331,6 +351,7 @@ class Order(BaseModel):
     side: Literal["buy", "sell"]
     qty: int = Field(strict=True, ge=100, le=100000, multiple_of=100)
     evidence: str = Field(min_length=4, max_length=500)
+    limit_cents: int | None = Field(default=None, strict=True, gt=0, le=100000000)
 
 
 def fill(order, q, *, check_universe=False):
@@ -338,6 +359,9 @@ def fill(order, q, *, check_universe=False):
         db.execute("BEGIN IMMEDIATE")
         previous = db.execute("SELECT * FROM fills WHERE id=?", (str(order.id),)).fetchone()
         if previous:
+            limit = db.execute("SELECT limit_cents FROM fill_limits WHERE fill_id=?", (str(order.id),)).fetchone()
+            if (limit["limit_cents"] if limit else None) != order.limit_cents:
+                raise HTTPException(409, "请求编号已使用")
             if (previous["symbol"], previous["side"], previous["qty"], previous["evidence"]) != (order.symbol, order.side, order.qty, order.evidence.strip()):
                 raise HTTPException(409, "请求编号已使用")
             return dict(previous)
@@ -354,12 +378,17 @@ def fill(order, q, *, check_universe=False):
         if reason or len(order.evidence.strip()) < 4:
             raise HTTPException(409, reason or "请记录判断依据")
         price = q["ask" if buying else "bid"]
+        if order.limit_cents is not None and (
+            (buying and price > order.limit_cents) or (not buying and price < order.limit_cents)
+        ):
+            raise HTTPException(409, "对手价未达到限价，本次未成交")
         if order.qty > q["ask_size" if buying else "bid_size"]:
             raise HTTPException(409, "一档对手量不足")
         gross = order.qty * price
-        fee = max(500, (gross*3+5000)//10000) + (gross+50000)//100000
+        fee = max(PAPER_FEES["minimum_cents"], (gross * PAPER_FEES["commission_bps"] + 5000) // 10000)
+        fee += (gross * PAPER_FEES["transfer_ppm"] + 500000) // 1000000
         if not buying:
-            fee += (gross*5+5000)//10000
+            fee += (gross * PAPER_FEES["sell_tax_bps"] + 5000) // 10000
         delta = -gross-fee if buying else gross-fee
         eligible = db.execute("""SELECT coalesce(sum(CASE WHEN side='sell' THEN -qty
             WHEN day < ? THEN qty ELSE 0 END),0) FROM fills WHERE symbol=?""", (day, order.symbol)).fetchone()[0]
@@ -368,6 +397,8 @@ def fill(order, q, *, check_universe=False):
         db.execute("INSERT INTO fills VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                    (str(order.id),order.symbol,order.side,order.qty,price,fee,delta,day,
                     stamp.isoformat(),order.evidence.strip(),q["time"]))
+        if order.limit_cents is not None:
+            db.execute("INSERT INTO fill_limits VALUES (?, ?)", (str(order.id), order.limit_cents))
         return dict(db.execute("SELECT * FROM fills WHERE id=?", (str(order.id),)).fetchone())
 
 
@@ -414,7 +445,89 @@ def trade_universe(db):
 @app.get("/api/market")
 def market():
     with closing(connect()) as db:
-        return {"stocks": trade_universe(db), "indices": INDICES, "initial": INITIAL}
+        return {"stocks": trade_universe(db), "indices": INDICES, "initial": INITIAL, "fees": PAPER_FEES}
+
+
+def eastmoney_snapshot(url):
+    response = httpx.get(url, timeout=5, headers={"User-Agent": UA})
+    response.raise_for_status()
+    payload = response.json()
+    if payload.get("rc") != 0 or not isinstance(payload.get("data"), dict):
+        raise ValueError("行情源尚无可用数据")
+    return payload["data"]
+
+
+def limit_pool(kind, date):
+    sort = "fbt:asc" if kind == "ZT" else "fund:asc"
+    url = (f"https://push2ex.eastmoney.com/getTopic{kind}Pool?"
+           "ut=7eea3edcaed734bea9cbfc24409ed989&dpt=wz.ztzt&Pageindex=0&pagesize=200"
+           f"&sort={sort}&date={date}")
+    data = eastmoney_snapshot(url)
+    total = data["tc"]
+    records = data["pool"]
+    if str(data["qdate"]) != date or type(total) is not int or not 0 <= len(records) <= total:
+        raise ValueError("涨跌停池日期或数量不一致")
+    rows = []
+    for item in records:
+        market = {0: "sz", 1: "sh"}.get(item["m"], "")
+        symbol = market + item["c"]
+        if stock_code(symbol):
+            rows.append({"symbol": symbol, "name": item["n"], "industry": item.get("hybk"),
+                         "streak": item.get("lbc") if kind == "ZT" else item.get("days")})
+    return {"count": total, "rows": rows, "complete": len(records) == total and len(rows) == total}
+
+
+def stock_money_flow(symbol):
+    market = {"sh": 1, "sz": 0}.get(symbol[:2])
+    if market is None:
+        raise ValueError("暂无此市场资金口径")
+    url = ("https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2"
+           f"&secids={market}.{symbol[2:]}&fields=f12,f14,f62")
+    rows = eastmoney_snapshot(url)["diff"]
+    value = rows[0]["f62"]
+    if rows[0]["f12"] != symbol[2:] or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError("暂无主力净额")
+    return {"net_yuan": value, "source": "东方财富", "asof": None}
+
+
+def optional_market_data(fetch, *args):
+    try:
+        return fetch(*args)
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, IndexError, AttributeError):
+        return None
+
+
+@app.get("/api/market-pulse")
+def market_pulse():
+    stamp = now()
+    date = stamp.strftime("%Y%m%d")
+    with CACHE_LOCK:
+        cached = CACHE.get("market-pulse")
+    if cached and cached["value"]["date"] == date and time.monotonic() - cached["at"] < 45:
+        return cached["value"]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        up = pool.submit(optional_market_data, limit_pool, "ZT", date)
+        down = pool.submit(optional_market_data, limit_pool, "DT", date)
+        up, down = up.result(), down.result()
+    heat = None
+    themes = []
+    if up and down and up["count"] + down["count"] > 0:
+        heat = round(100 * up["count"] / (up["count"] + down["count"]))
+    if up and up["complete"]:
+        themes = Counter(row["industry"] for row in up["rows"] if row["industry"]).most_common(6)
+    value = {"date": date, "fetched_at": now().isoformat(), "up": up, "down": down,
+             "heat": heat, "themes": themes, "source": "东方财富涨跌停池"}
+    with CACHE_LOCK:
+        CACHE["market-pulse"] = {"at": time.monotonic(), "value": value}
+    return value
+
+
+@app.get("/api/stock/{symbol}/money-flow")
+def money_flow(symbol: str):
+    if not stock_code(symbol):
+        raise HTTPException(404, "股票代码无效")
+    value = optional_market_data(stock_money_flow, symbol)
+    return {"data": value}
 
 
 @app.get("/api/overview")
@@ -684,6 +797,22 @@ def market_quote(symbol: str):
         if symbol not in trade_universe(db):
             raise HTTPException(422, "请先加入自选")
     return quote(symbol, details=True)
+
+
+@app.get("/api/trade-state/{symbol}")
+def trade_state(symbol: str):
+    if not stock_code(symbol):
+        raise HTTPException(404, "股票代码无效")
+    day = now().date().isoformat()
+    with closing(connect()) as db:
+        db.execute("BEGIN")
+        position = db.execute("""SELECT
+            coalesce(sum(CASE WHEN side='buy' THEN qty ELSE -qty END), 0) AS qty,
+            coalesce(sum(CASE WHEN side='sell' THEN -qty WHEN day < ? THEN qty ELSE 0 END), 0) AS sellable
+            FROM fills WHERE symbol=?""", (day, symbol)).fetchone()
+        rows = db.execute("""SELECT side, qty, price, fee, stamp, day, evidence
+            FROM fills WHERE symbol=? ORDER BY rowid DESC LIMIT 100""", (symbol,))
+        return {"cash": balance(db), **dict(position), "fills": [dict(row) for row in rows]}
 
 
 @app.get("/api/account")
