@@ -75,3 +75,39 @@ class TradingTests(unittest.TestCase):
             self.assertEqual(state["sellable"], 0)
             self.assertEqual(state["fills"][0]["price"], 1000)
             self.assertLess(state["cash"], atlas.INITIAL)
+
+    def test_pending_order_fill_cancel_and_expiry(self):
+        from types import SimpleNamespace
+
+        stamp = datetime(2026, 12, 10, 10, tzinfo=atlas.CN)
+        request = SimpleNamespace(headers={"origin": "http://localhost"},
+                                  url=SimpleNamespace(scheme="http", netloc="localhost"))
+        quote = dict(time=stamp.isoformat(), bid=999, ask=1000, bid_size=1000, ask_size=1000)
+        order = atlas.Order(id=uuid4(), symbol="sh600036", side="buy", qty=100,
+                            evidence="test evidence", limit_cents=1000)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            atlas, "DB", Path(tmp) / "ledger.db"
+        ), patch.object(atlas, "now", return_value=stamp) as clock, patch.object(atlas, "quote", return_value=quote):
+            cancelled = order.model_copy(update={"id": uuid4()})
+            waiting = order.model_copy(update={"id": uuid4(), "limit_cents": 999})
+            for item in (order, cancelled, waiting):
+                self.assertEqual(atlas.place_pending(item, request)["status"], "open")
+            atlas.cancel_pending(cancelled.id, request)
+            atlas.process_pending()
+            atlas.process_pending()
+            states = {item["id"]: item["status"] for item in atlas.pending_orders(order.symbol)}
+            self.assertEqual(states, {str(order.id): "filled", str(cancelled.id): "cancelled", str(waiting.id): "open"})
+            self.assertEqual(len(atlas.trade_state(order.symbol)["fills"]), 1)
+            clock.return_value = stamp.replace(hour=15)
+            atlas.process_pending()
+            self.assertEqual(atlas.pending_orders(order.symbol)[0]["status"], "expired")
+
+    def test_backtest_signal_uses_previous_close(self):
+        rows = [
+            dict(open=100, close=100, ma20=100),
+            dict(open=100, close=200, ma20=110),
+            dict(open=200, close=200, ma20=120),
+        ]
+        result = atlas.backtest_window(rows, 1, "ma20")
+        self.assertLess(result["return_pct"], 0)
+        self.assertEqual(result["executions"], 2)

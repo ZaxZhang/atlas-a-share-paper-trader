@@ -238,6 +238,27 @@ dialog#settings-dialog{width:min(460px,calc(100% - 24px))}
 .pulse-boards section{border:1px solid var(--line);border-radius:16px;padding:14px;min-width:0}
 .pulse-boards button{margin:0;padding:4px 0;text-align:left}
 @media(max-width:760px){.pulse-boards{grid-template-columns:1fr}}
+
+@media(min-width:1051px){.trade-columns{grid-template-columns:minmax(0,1.9fr) minmax(0,.95fr) minmax(0,1.03fr)}}
+#trade-chart{height:clamp(330px,37vw,510px)}
+.trade-chart h2{font-size:18px}
+.trade-book,.trade-ticket{padding:clamp(12px,1.5vw,20px)}
+#trade-depth th{white-space:nowrap}
+#trade-depth td{font-variant-numeric:tabular-nums}
+#trade-depth .depth-bid{--depth-ink:#ac2f39;--depth-fill:#f9dce0}
+#trade-depth .depth-ask{--depth-ink:#12654e;--depth-fill:#d4eee4}
+#trade-depth .depth-best{font-weight:750}
+#trade-depth .depth-best td{border-top:1px solid #d9e1ed;border-bottom:1px solid #d9e1ed}
+#trade-depth td:first-child,#trade-depth td:nth-child(2){color:var(--depth-ink)}
+#trade-depth .depth-amount{background:linear-gradient(to left,var(--depth-fill) var(--depth-size),transparent var(--depth-size))}
+.depth-caption{display:flex;justify-content:space-between;gap:8px;font-size:12px;font-weight:650}
+.depth-meter{height:5px;border-radius:10px;margin-top:5px;background:linear-gradient(to right,#cc5961 var(--bid-share),#3d987e var(--bid-share))}
+#depth-summary .meta{margin:4px 0 12px;font-size:11px}
+.trade-side{display:grid;grid-template-columns:1fr 1fr;gap:4px;padding:4px;border-radius:13px;background:#f0f3f8}
+.trade-side button{border:0;border-radius:10px;padding:8px;background:transparent;color:var(--muted);font-weight:650}
+.trade-side [data-side=buy][aria-pressed=true]{background:#fbe3e4;color:#a22632}
+.trade-side [data-side=sell][aria-pressed=true]{background:#dff3ea;color:#14624c}
+#trade.sell-side #send:not(:disabled){background:#146b53}
 </style>
 <header class="shell">
   <div class="top">
@@ -277,7 +298,7 @@ dialog#settings-dialog{width:min(460px,calc(100% - 24px))}
 
   </section>
   <article class="chart-panel">
-    <div class="chart-head"><h2 id="chart-title">上证指数 分时</h2><span class="chart-badge">分时走势</span></div>
+    <div class="chart-head"><h2 id="chart-title">上证指数 分时</h2><button type="button" class="soft-button" id="index-history">查看指数日 K</button></div>
     <canvas id="index-chart" role="img" aria-label="证券分时走势"></canvas>
     <p id="chart-readout">等待分时数据</p>
   </article>
@@ -335,6 +356,7 @@ dialog#settings-dialog{width:min(460px,calc(100% - 24px))}
     <article class="panel trade-book">
       <h2>五档盘口</h2>
       <div id="trade-depth" class="table-wrap"></div>
+      <div id="depth-summary" aria-label="五档挂单量对比"></div>
       <dl class="book" id="book"></dl>
       <p class="meta" id="book-source"></p>
     </article>
@@ -343,9 +365,16 @@ dialog#settings-dialog{width:min(460px,calc(100% - 24px))}
       <p id="trade-balances" class="meta" role="status"></p>
       <form id="trade">
         <label class="ticket-wide">标的 <select id="symbol"></select></label>
-        <label>方向 <select id="side"><option value="buy">买入</option><option value="sell">卖出</option></select></label>
+        <div class="ticket-wide trade-side" role="group" aria-label="委托方向">
+          <select id="side" aria-label="委托方向" hidden><option value="buy">买入</option><option value="sell">卖出</option></select>
+          <button type="button" data-side="buy" aria-pressed="true">买入</button>
+          <button type="button" data-side="sell" aria-pressed="false">卖出</button>
+        </div>
         <label>股数 <input id="qty" type="number" min="100" step="100" value="100" required></label>
-        <label class="ticket-wide">保护限价（元，可选）
+        <label class="ticket-wide">委托方式 <select id="order-mode">
+          <option value="instant">立即尝试成交</option><option value="pending">当日限价挂单</option>
+        </select></label>
+        <label class="ticket-wide">限价（元，挂单必填）
           <input id="limit-price" type="number" inputmode="decimal" min="0.01" max="1000000" step="0.01"
                  placeholder="买入最高价 / 卖出最低价">
         </label>
@@ -356,6 +385,11 @@ dialog#settings-dialog{width:min(460px,calc(100% - 24px))}
       <p id="message" role="status"></p>
     </article>
   </div>
+  <section class="panel" aria-labelledby="pending-title">
+    <h2 id="pending-title">当前标的挂单</h2>
+    <p class="meta">当日有效，成交时校验现金、T+1 与盘口。挂单期间不预扣资金。</p>
+    <div id="pending-orders" class="table-wrap"></div>
+  </section>
   <section class="panel" aria-labelledby="trade-fills-title">
     <h2 id="trade-fills-title">当前标的模拟成交</h2>
     <div id="trade-fills" class="table-wrap"></div>
@@ -405,6 +439,9 @@ dialog#settings-dialog{width:min(460px,calc(100% - 24px))}
         <p id="history-summary" role="status"></p>
         <canvas id="stock-history" role="img" aria-label="日 K 线及成交量图" style="display:block;width:100%;height:300px"></canvas>
         <p id="history-readout"></p>
+        <button id="run-backtest" type="button" class="soft-button">运行历史验证</button>
+        <p id="backtest-status" role="status"></p>
+        <div id="backtest-results" class="table-wrap"></div>
       </section>
       <aside>
         <section class="research-card"><h3>相关股票</h3>
@@ -1146,7 +1183,58 @@ async function refreshStockFlow(symbol){
   }
 }
 
+function resetBacktest(){
+  $('backtest-results').replaceChildren();
+  $('backtest-status').textContent = '';
+}
+
+$('index-history').onclick = () => {
+  const selected = state.chartCode;
+  const active = state.board?.indices.find(item => item.code === selected);
+  detailSymbol = active?.code || 'sh000001';
+  $('stock-dialog').showModal();
+  $('stock-detail').hidden = false;
+  $('stock-title').textContent = (active?.name || '上证指数') + ' · 日 K';
+  $('stock-quote').textContent = '';
+  $('stock-flow').textContent = '';
+  $('watch-toggle').hidden = true;
+  $('stock-trade').hidden = true;
+  $('stock-detail').querySelector('aside').hidden = true;
+  resetBacktest();
+  refreshStockHistory();
+};
+
+let backtestBusy = false;
+$('run-backtest').onclick = async () => {
+  const symbol = detailSymbol;
+  if (!symbol || backtestBusy) return;
+  backtestBusy = true;
+  resetBacktest();
+  $('run-backtest').disabled = true;
+  $('backtest-status').textContent = '正在验证固定策略';
+  try {
+    const report = await api('backtest/' + symbol);
+    if (symbol !== detailSymbol) return;
+    $('backtest-status').textContent = '样本外 ' + report.sample.join(' 至 ') + ' · ' + report.adjustment
+      + ' · 单位资金，计入比例费用及滑点';
+    $('backtest-results').replaceChildren(table(
+      [['策略'], ['早期收益', 'num'], ['样本外收益', 'num'], ['样本外回撤', 'num'], ['样本外成交次数', 'num']],
+      report.results.map(item => [[item.strategy], [pct(item.earlier.return_pct), 'num'],
+        [pct(item.sample.return_pct), 'num'], [pct(item.sample.drawdown_pct), 'num'], [item.sample.executions, 'num']])
+    ));
+  } catch (error) {
+    if (symbol === detailSymbol) $('backtest-status').textContent = error.message;
+  } finally {
+    backtestBusy = false;
+    $('run-backtest').disabled = false;
+  }
+};
+
 async function openStock(match){
+  $('watch-toggle').hidden = false;
+  $('stock-trade').hidden = false;
+  $('stock-detail').querySelector('aside').hidden = false;
+  resetBacktest();
   if (!$('stock-dialog').open) $('stock-dialog').showModal();
   selectIndex(match.symbol);
   $('stock-detail').hidden = false;
@@ -1244,6 +1332,45 @@ function drawTradeChart(){
     tradeLedger?.symbol === tradeSeries?.code ? tradeLedger?.fills : []);
 }
 
+async function refreshPending(symbol){
+  const target = $('pending-orders');
+  try {
+    const orders = await api('orders/' + symbol);
+    if (symbol !== $('symbol').value) return;
+    if (!orders.length) {
+      target.textContent = '暂无挂单';
+      return;
+    }
+    const labels = {open:'等待撮合', filled:'已成交', cancelled:'已撤销', expired:'已失效'};
+    const grid = table([['时间'], ['方向'], ['股数'], ['限价'], ['状态'], ['操作']], orders.map(item => [
+      [timeText(item.stamp)], [item.side === 'buy' ? '买入' : '卖出'], [item.qty], [money(item.limit_cents)],
+      [labels[item.status] || item.status], ['—']
+    ]));
+    orders.forEach((item, index) => {
+      if (item.status !== 'open') return;
+      const button = node('button', 'soft-button', '撤单');
+      button.type = 'button';
+      button.onclick = async () => {
+        button.disabled = true;
+        try { await api('orders/' + item.id, {method:'DELETE'}); }
+        catch (error) { $('message').textContent = error.message; }
+        finally { refreshPending(symbol); }
+      };
+      grid.tBodies[0].rows[index].cells[5].replaceChildren(button);
+    });
+    target.replaceChildren(grid);
+  } catch (error) {
+    if (symbol === $('symbol').value) target.textContent = error.message;
+  }
+}
+
+function updateTradeSubmit(){
+  const pending = $('order-mode').value === 'pending';
+  $('limit-price').required = pending;
+  $('send').textContent = pending ? '提交模拟挂单' : '提交模拟委托';
+  $('send').disabled = state.pending || !$('symbol').value || (!pending && state.blocked);
+}
+
 async function refreshTradeLedger(symbol){
   const version = ++tradeLedgerVersion;
   const balances = $('trade-balances');
@@ -1294,16 +1421,38 @@ async function refreshTradeChart(symbol){
 
 function renderDepth(depth){
   const wrap = $('trade-depth');
-  if (!depth) { wrap.replaceChildren(); return; }
+  const summary = $('depth-summary');
+  if (!depth) { wrap.replaceChildren(); summary.replaceChildren(); return; }
   const rows = [];
-  for (const [levels, label, color, order] of [
-    [depth.asks, '卖', 'up', [4,3,2,1,0]], [depth.bids, '买', 'down', [0,1,2,3,4]]
+  const scales = [];
+  const peak = Math.max(1, ...[...depth.asks, ...depth.bids].map(level => level?.shares || 0));
+  for (const [levels, label, style, order] of [
+    [depth.asks, '卖', 'ask', [4,3,2,1,0]], [depth.bids, '买', 'bid', [0,1,2,3,4]]
   ]) for (const index of order){
     const level = levels[index];
-    rows.push([[label + (index + 1), color], [level ? points(level.price) : '—', 'num'],
-      [level ? level.shares.toLocaleString('zh-CN') : '—', 'num']]);
+    rows.push([[label + (index + 1)], [level ? points(level.price) : '—', 'num'],
+      [level ? level.shares.toLocaleString('zh-CN') : '—', 'num depth-amount']]);
+    scales.push([style, index, level ? 100 * level.shares / peak : 0]);
   }
-  wrap.replaceChildren(table([['档位'], ['价格', 'num'], ['股数', 'num']], rows));
+  const grid = table([['档位'], ['价格', 'num'], ['挂单股数', 'num']], rows);
+  scales.forEach(([style,index,width], position) => {
+    const row = grid.tBodies[0].rows[position];
+    row.classList.add('depth-' + style);
+    if (index === 0) row.classList.add('depth-best');
+    row.style.setProperty('--depth-size', width + '%');
+  });
+  wrap.replaceChildren(grid);
+  const sum = levels => levels.reduce((total, level) => total + (level?.shares || 0), 0);
+  const bid = sum(depth.bids), ask = sum(depth.asks);
+  summary.replaceChildren();
+  if (!(bid + ask)) return;
+  const share = Math.round(100 * bid / (bid + ask));
+  const details = node('div', 'depth-caption');
+  details.append(node('span', 'up', '买盘 ' + share + '%'), node('span', 'down', '卖盘 ' + (100-share) + '%'));
+  const bar = node('div', 'depth-meter');
+  bar.setAttribute('aria-hidden', 'true');
+  bar.style.setProperty('--bid-share', share + '%');
+  summary.append(details, bar, node('p', 'meta', '按当前五档挂单股数计算'));
 }
 
 function updateOrderEstimate(){
@@ -1337,6 +1486,7 @@ async function refreshQuote(){
   if (!symbol) return;
   refreshTradeChart(symbol);
   refreshTradeLedger(symbol);
+  refreshPending(symbol);
   try {
     const quote = await api('quote/' + symbol);
     if (symbol !== select.value) return;
@@ -1353,10 +1503,6 @@ async function refreshQuote(){
     $('trade-status').classList.toggle('warn', state.blocked);
     $('book').replaceChildren(
       bookRow('昨收', money(quote.previous)),
-      bookRow('买一', money(quote.bid)),
-      bookRow('卖一', money(quote.ask)),
-      bookRow('买一量', quote.bid_size + ' 股'),
-      bookRow('卖一量', quote.ask_size + ' 股'),
       bookRow('行情时间', timeText(quote.time))
     );
     $('book-source').textContent = quote.source + ' · 报价超过 20 秒或盘口不足时禁止撮合';
@@ -1373,7 +1519,7 @@ async function refreshQuote(){
     $('book-source').textContent = '';
   }
   updateOrderEstimate();
-  $('send').disabled = state.blocked || state.pending;
+  updateTradeSubmit();
 }
 
 function table(headers, rows){
@@ -1533,20 +1679,32 @@ $('symbol').addEventListener('change', () => {
   resetOrder(); state.blocked = true; $('send').disabled = true;
   renderTradeFavorites(); refreshQuote();
 });
+for (const button of document.querySelectorAll('.trade-side button')){
+  button.onclick = () => {
+    $('side').value = button.dataset.side;
+    for (const option of document.querySelectorAll('.trade-side button')){
+      option.setAttribute('aria-pressed', String(option === button));
+    }
+    $('trade').classList.toggle('sell-side', button.dataset.side === 'sell');
+    $('side').dispatchEvent(new Event('input', {bubbles:true}));
+  };
+}
 $('trade').addEventListener('input', resetOrder);
 $('trade').addEventListener('input', updateOrderEstimate);
+$('order-mode').addEventListener('change', updateTradeSubmit);
 $('trade').addEventListener('submit', async event => {
   event.preventDefault();
-  if (state.pending || state.blocked) return;
+  const pending = $('order-mode').value === 'pending';
+  if (state.pending || (!pending && state.blocked)) return;
   state.pending = true;
   $('send').disabled = true;
   try {
-    await api('order', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({
+    await api(pending ? 'orders' : 'order', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({
       id:state.orderId, symbol:$('symbol').value, side:$('side').value,
       qty:Number($('qty').value), evidence:$('why').value,
       limit_cents:$('limit-price').value ? Math.round(Number($('limit-price').value) * 100) : null
     })});
-    $('message').textContent = '已按一档对手价模拟成交，可在“账户复盘”查看。';
+    $('message').textContent = pending ? '挂单已提交，可在当前标的挂单列表查看。' : '已按一档对手价模拟成交，可在成交记录查看。';
     state.orderId = crypto.randomUUID();
   } catch (error) {
     $('message').textContent = error.message;

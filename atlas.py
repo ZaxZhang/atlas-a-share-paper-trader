@@ -305,6 +305,9 @@ def connect():
     db.execute("""CREATE TABLE IF NOT EXISTS fill_limits (
         fill_id TEXT PRIMARY KEY, limit_cents INTEGER NOT NULL)""")
     db.execute("CREATE TABLE IF NOT EXISTS watchlist (symbol TEXT PRIMARY KEY, name TEXT NOT NULL)")
+    db.execute("""CREATE TABLE IF NOT EXISTS pending_orders (
+        id TEXT PRIMARY KEY, symbol TEXT NOT NULL, payload TEXT NOT NULL,
+        day TEXT NOT NULL, stamp TEXT NOT NULL, status TEXT NOT NULL)""")
     return db
 
 
@@ -354,9 +357,15 @@ class Order(BaseModel):
     limit_cents: int | None = Field(default=None, strict=True, gt=0, le=100000000)
 
 
-def fill(order, q, *, check_universe=False):
+def fill(order, q, *, check_universe=False, queued=False):
     with closing(connect()) as db, db:
         db.execute("BEGIN IMMEDIATE")
+        pending = db.execute("SELECT status, day FROM pending_orders WHERE id=?", (str(order.id),)).fetchone()
+        if queued:
+            if not pending or pending["status"] != "open" or pending["day"] != now().date().isoformat():
+                raise HTTPException(409, "挂单已失效")
+        elif pending:
+            raise HTTPException(409, "请求编号已用于挂单")
         previous = db.execute("SELECT * FROM fills WHERE id=?", (str(order.id),)).fetchone()
         if previous:
             limit = db.execute("SELECT limit_cents FROM fill_limits WHERE fill_id=?", (str(order.id),)).fetchone()
@@ -399,7 +408,43 @@ def fill(order, q, *, check_universe=False):
                     stamp.isoformat(),order.evidence.strip(),q["time"]))
         if order.limit_cents is not None:
             db.execute("INSERT INTO fill_limits VALUES (?, ?)", (str(order.id), order.limit_cents))
+        if queued:
+            db.execute("UPDATE pending_orders SET status='filled' WHERE id=?", (str(order.id),))
         return dict(db.execute("SELECT * FROM fills WHERE id=?", (str(order.id),)).fetchone())
+
+
+def process_pending():
+    stamp = now()
+    day = stamp.date().isoformat()
+    with closing(connect()) as db, db:
+        db.execute("UPDATE pending_orders SET status='expired' WHERE status='open' AND day<?", (day,))
+        if stamp.time() >= wall(14, 57):
+            db.execute("UPDATE pending_orders SET status='expired' WHERE status='open' AND day=?", (day,))
+        rows = db.execute("SELECT payload FROM pending_orders WHERE status='open' AND day=? ORDER BY rowid", (day,)).fetchall()
+    if not rows or stamp.weekday() >= 5 or not (
+        wall(9, 30) <= stamp.time() < wall(11, 30) or wall(13) <= stamp.time() < wall(14, 57)
+    ):
+        return
+    quotes = {}
+    for row in rows:
+        order = Order.model_validate_json(row["payload"])
+        try:
+            if order.symbol not in quotes:
+                quotes[order.symbol] = None
+                quotes[order.symbol] = quote(order.symbol, details=True)
+            if quotes[order.symbol]:
+                fill(order, quotes[order.symbol], check_universe=True, queued=True)
+        except HTTPException:
+            continue
+
+
+async def pending_loop():
+    while True:
+        try:
+            await asyncio.to_thread(process_pending)
+        except sqlite3.Error:
+            pass
+        await asyncio.sleep(8)
 
 
 def with_age(rows, stamp):
@@ -417,12 +462,13 @@ def with_age(rows, stamp):
 @asynccontextmanager
 async def lifespan(app):
     app.state.news = {}
-    task = asyncio.create_task(news.collect(app.state.news))
+    tasks = [asyncio.create_task(news.collect(app.state.news)), asyncio.create_task(pending_loop())]
     try:
         yield
     finally:
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 app = FastAPI(title="ATLAS A股模拟交易", lifespan=lifespan)
@@ -550,8 +596,8 @@ def chart(code: str):
 
 @app.get("/api/history/{symbol}")
 def stock_history(symbol: str, days: Literal["20", "60", "120", "250"] = "60"):
-    if not stock_code(symbol):
-        raise HTTPException(404, "股票代码无效")
+    if symbol not in INDICES and not stock_code(symbol):
+        raise HTTPException(404, "证券代码无效")
     days = int(days)
     try:
         response = httpx.get("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get",
@@ -596,6 +642,52 @@ def stock_history(symbol: str, days: Literal["20", "60", "120", "250"] = "60"):
                 "source": "腾讯行情", "symbol": symbol}
     except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError, ArithmeticError):
         raise HTTPException(503, "日 K 线暂不可用") from None
+
+
+def backtest_window(candles, split, strategy):
+    equity = peak = 1.0
+    drawdown = 0.0
+    held = False
+    switches = 0
+    # Fixed demonstration assumptions: commission and slippage each 3 bps per side,
+    # with stamp duty of 5 bps on sales. Unit-notional results ignore lot and minimum fees.
+    for index in range(split, len(candles)):
+        row, previous = candles[index], candles[index - 1]
+        target = strategy == "hold" or (
+            strategy == "ma20" and previous["ma20"] is not None and previous["close"] > previous["ma20"]
+        )
+        if held:
+            equity *= row["open"] / previous["close"]
+        if target != held:
+            equity *= 1 - (0.0006 if target else 0.0011)
+            switches += 1
+        held = target
+        if held:
+            equity *= row["close"] / row["open"]
+        peak = max(peak, equity)
+        drawdown = max(drawdown, (peak - equity) / peak)
+    if held:
+        equity *= 1 - 0.0011
+        switches += 1
+        drawdown = max(drawdown, (peak - equity) / peak)
+    return {"return_pct": round((equity - 1) * 100, 2),
+            "drawdown_pct": round(drawdown * 100, 2), "executions": switches}
+
+
+@app.get("/api/backtest/{symbol}")
+def research_backtest(symbol: str):
+    history = stock_history(symbol, "250")
+    today = now().date().isoformat()
+    rows = [row for row in history["candles"] if row["date"] < today]
+    if len(rows) < 80:
+        raise HTTPException(409, "已结束交易日不足 80 个")
+    split = len(rows) * 7 // 10
+    return {"sample": [rows[split]["date"], rows[-1]["date"]],
+            "earlier": [rows[20]["date"], rows[split - 1]["date"]],
+            "adjustment": history["adjustment"],
+            "results": [{"strategy": title, "earlier": backtest_window(rows[:split], 20, policy),
+                         "sample": backtest_window(rows, split, policy)}
+                        for policy, title in (("hold", "买入持有"), ("ma20", "MA20 趋势"), ("cash", "持有现金"))]}
 
 
 app.get("/api/search")(search)
@@ -846,3 +938,49 @@ def submit(order: Order, request: Request):
     if not auth.same_origin(request):
         raise HTTPException(403)
     return fill(order, market_quote(order.symbol), check_universe=True)
+
+@app.get("/api/orders/{symbol}")
+def pending_orders(symbol: str):
+    with closing(connect()) as db:
+        rows = db.execute("""SELECT payload, status, stamp FROM pending_orders
+            WHERE symbol=? ORDER BY rowid DESC LIMIT 100""", (symbol,))
+        return [{**json.loads(row["payload"]), "status": row["status"], "stamp": row["stamp"]} for row in rows]
+
+
+@app.post("/api/orders")
+def place_pending(order: Order, request: Request):
+    if not auth.same_origin(request):
+        raise HTTPException(403)
+    if not stock_code(order.symbol) or order.limit_cents is None or len(order.evidence.strip()) < 4:
+        raise HTTPException(422, "挂单需要有效股票、限价和判断依据")
+    if order.side == "buy" and order.symbol.startswith(("sh688", "sh689")) and order.qty < 200:
+        raise HTTPException(422, "科创板买入至少 200 股")
+    stamp = now()
+    with closing(connect()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        payload = order.model_dump_json()
+        old = db.execute("SELECT payload, status FROM pending_orders WHERE id=?", (str(order.id),)).fetchone()
+        if old and old["payload"] == payload:
+            return {"status": old["status"]}
+        if old or db.execute("SELECT 1 FROM fills WHERE id=?", (str(order.id),)).fetchone():
+            raise HTTPException(409, "请求编号已使用")
+        if order.symbol not in trade_universe(db):
+            raise HTTPException(422, "请先加入自选")
+        if stamp.weekday() >= 5 or stamp.time() >= wall(14, 57):
+            raise HTTPException(409, "当日挂单已截止")
+        if db.execute("SELECT count(*) FROM pending_orders WHERE status='open' AND day=?", (stamp.date().isoformat(),)).fetchone()[0] >= 30:
+            raise HTTPException(409, "待处理挂单已达上限")
+        db.execute("INSERT INTO pending_orders VALUES (?,?,?,?,?,?)",
+                   (str(order.id), order.symbol, payload, stamp.date().isoformat(), stamp.isoformat(), "open"))
+    return {"status": "open"}
+
+
+@app.delete("/api/orders/{order_id}")
+def cancel_pending(order_id: UUID, request: Request):
+    if not auth.same_origin(request):
+        raise HTTPException(403)
+    with closing(connect()) as db, db:
+        changed = db.execute("UPDATE pending_orders SET status='cancelled' WHERE id=? AND status='open'", (str(order_id),))
+        if not changed.rowcount:
+            raise HTTPException(409, "挂单已成交、撤销或失效")
+    return {"status": "cancelled"}
