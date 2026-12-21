@@ -4,6 +4,7 @@
 """
 
 import asyncio
+import broker
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import math
@@ -984,3 +985,87 @@ def cancel_pending(order_id: UUID, request: Request):
         if not changed.rowcount:
             raise HTTPException(409, "挂单已成交、撤销或失效")
     return {"status": "cancelled"}
+
+@app.get("/api/order-book")
+def order_book(status: Literal["all", "open", "filled", "cancelled", "expired"] = "all"):
+    with closing(connect()) as db:
+        rows = db.execute("""SELECT payload, status, stamp FROM pending_orders
+            WHERE (?='all' OR status=?) ORDER BY (status='open') DESC, rowid DESC LIMIT 200""",
+            (status, status))
+        return [{**json.loads(row["payload"]), "status": row["status"], "stamp": row["stamp"]} for row in rows]
+
+
+def authorize_broker(request: Request):
+    import hmac
+    access_file = HOME / "data" / "broker-access.txt"
+    if not auth.same_origin(request) or request.url.hostname not in {"127.0.0.1", "localhost"}:
+        raise HTTPException(403, "请在本机打开券商账户")
+    access_file.parent.mkdir(exist_ok=True)
+    if not access_file.exists():
+        import secrets
+        try:
+            with access_file.open("x", encoding="utf-8") as file:
+                file.write(secrets.token_urlsafe(24))
+        except FileExistsError:
+            pass
+    expected = access_file.read_text(encoding="utf-8").strip()
+    if not expected or not hmac.compare_digest(expected, request.headers.get("x-broker-access", "")):
+        raise HTTPException(403, "请从本机 data/broker-access.txt 读取授权码。")
+
+
+
+@app.post("/api/broker/snapshot")
+def broker_snapshot(request: Request):
+    authorize_broker(request)
+    try:
+        return broker.snapshot(HOME / ".env.qmt")
+    except broker.BrokerUnavailable as exc:
+        raise HTTPException(503, str(exc)) from None
+
+class BrokerBinding(BaseModel):
+    account: SecretStr
+    directory: SecretStr
+
+
+broker_lock = threading.Lock()
+
+
+@app.get("/api/broker/status")
+def broker_status():
+    import importlib.util
+    return {"configured": (HOME / ".env.qmt").is_file(),
+            "sdk": importlib.util.find_spec("xtquant") is not None}
+
+
+@app.put("/api/broker/binding")
+def bind_broker(binding: BrokerBinding, request: Request):
+    authorize_broker(request)
+    account = binding.account.get_secret_value().strip()
+    directory = binding.directory.get_secret_value().strip()
+    path = Path(directory)
+    if (not re.fullmatch(r"[0-9]{6,30}", account) or not path.is_absolute()
+            or directory.startswith(("//", chr(92) * 2)) or not directory.isprintable() or '"' in directory):
+        raise HTTPException(422, "请填写资金账号和本机 userdata_mini 完整路径")
+    if path.name.lower() != "userdata_mini" or not path.is_dir():
+        raise HTTPException(422, "未找到本机 userdata_mini 目录")
+    with broker_lock:
+        with tempfile.NamedTemporaryFile(dir=HOME, prefix=".env.qmt.", mode="w",
+                                         encoding="utf-8", delete=False) as handle:
+            temporary = Path(handle.name)
+        try:
+            temporary.write_text(f"QMT_ACCOUNT={account}\nQMT_USERDATA={path}\n", encoding="utf-8")
+            broker.snapshot(temporary)
+            temporary.replace(HOME / ".env.qmt")
+        except broker.BrokerUnavailable as exc:
+            raise HTTPException(503, str(exc)) from None
+        finally:
+            temporary.unlink(missing_ok=True)
+    return {"configured": True, "suffix": account[-4:]}
+
+
+@app.delete("/api/broker/binding")
+def unbind_broker(request: Request):
+    authorize_broker(request)
+    with broker_lock:
+        (HOME / ".env.qmt").unlink(missing_ok=True)
+    return {"configured": False}

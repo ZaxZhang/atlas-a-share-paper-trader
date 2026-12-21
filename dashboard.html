@@ -386,7 +386,13 @@ dialog#settings-dialog{width:min(460px,calc(100% - 24px))}
     </article>
   </div>
   <section class="panel" aria-labelledby="pending-title">
-    <h2 id="pending-title">当前标的挂单</h2>
+    <div class="watch-head">
+      <h2 id="pending-title">模拟委托管理</h2>
+      <div class="watch-actions">
+        <select id="order-scope" aria-label="股票范围"><option value="all">全部标的</option><option value="current">当前标的</option></select>
+        <select id="order-status" aria-label="委托状态"><option value="all">全部状态</option><option value="open">待撮合</option><option value="filled">已成交</option><option value="cancelled">已撤销</option><option value="expired">已失效</option></select>
+      </div>
+    </div>
     <p class="meta">当日有效，成交时校验现金、T+1 与盘口。挂单期间不预扣资金。</p>
     <div id="pending-orders" class="table-wrap"></div>
   </section>
@@ -400,6 +406,14 @@ dialog#settings-dialog{width:min(460px,calc(100% - 24px))}
     <div><h1 class="page-title">账户与复盘</h1><p id="account-status" role="status">正在读取模拟账户</p></div>
     <div class="quote"><span id="equity">—</span><small>总资产</small><span id="account-pnl" class="delta flat"></span></div>
   </div>
+  <section class="panel" aria-label="券商账户">
+    <div class="watch-head"><h2>券商账户 · MiniQMT 只读</h2>
+      <input type="password" id="broker-access" autocomplete="off" aria-label="本机授权码" placeholder="本机授权码">
+      <button type="button" class="soft-button" id="broker-refresh">读取本机账户</button></div>
+    <p id="broker-info" class="meta" role="status">在设置中绑定 MiniQMT 后输入本机授权码查询。</p>
+    <div id="broker-data" class="table-wrap"></div>
+  </section>
+  <h2 style="margin:20px 0 10px">模拟账户</h2>
   <section class="grid" id="account-cards" aria-label="账户指标"></section>
   <section class="panel" style="margin-top:16px">
     <div class="section-head" style="margin-top:0"><h2>持仓</h2><p>先进先出计算成本，现价取自最新行情</p></div>
@@ -472,6 +486,18 @@ dialog#settings-dialog{width:min(460px,calc(100% - 24px))}
     <button type="button" id="clear-deepseek" class="soft-button">解除绑定</button>
   </form>
   <p id="deepseek-status" role="status"></p>
+  <hr>
+  <h3>券商绑定 · MiniQMT 只读</h3>
+  <p class="meta" id="binding-state"></p>
+  <form id="binding-form" autocomplete="off">
+    <label>资金账号<input id="binding-account" type="password" inputmode="numeric" required></label>
+    <label>本机客户端数据目录<input id="binding-directory" placeholder="D:\MiniQMT\userdata_mini" required></label>
+    <label>本机授权码<input id="binding-access" type="password" autocomplete="off"></label>
+    <p class="meta">首次提交会在项目 data/broker-access.txt 生成授权码。请在本机网页填写。</p>
+    <button class="primary-button" type="submit">测试连接并绑定</button>
+    <button class="soft-button" id="binding-remove" type="button">解除绑定</button>
+    <p id="binding-result" role="status"></p>
+  </form>
 </dialog>
 <script>
 const $ = id => document.getElementById(id);
@@ -750,6 +776,7 @@ async function updateDeepSeekSettings(options){
 
 $('open-settings').onclick = $('analysis-settings').onclick = () => {
   $('settings-dialog').showModal();
+  showBindingStatus();
   updateDeepSeekSettings();
 };
 $('deepseek-settings').onsubmit = e => {
@@ -758,6 +785,41 @@ $('deepseek-settings').onsubmit = e => {
     body:JSON.stringify({key:$('deepseek-key').value})});
 };
 $('clear-deepseek').onclick = () => updateDeepSeekSettings({method:'DELETE'});
+async function showBindingStatus(){
+  try {
+    const data = await api('broker/status');
+    $('binding-state').textContent = (data.configured ? '已保存配置' : '未绑定')
+      + (data.sdk ? ' · 已检测到 xtquant' : ' · 当前服务缺少 xtquant');
+    $('binding-remove').disabled = !data.configured;
+  } catch (error) { $('binding-state').textContent = error.message; }
+}
+$('settings-dialog').addEventListener('close', () => {
+  $('binding-form').reset();
+  $('binding-result').textContent = '';
+});
+async function changeBinding(remove){
+  const form = $('binding-form');
+  const result = $('binding-result');
+  const options = {method:remove ? 'DELETE' : 'PUT', headers:{
+    'Content-Type':'application/json', 'X-Broker-Access':$('binding-access').value.trim()
+  }};
+  if (!remove) options.body = JSON.stringify({account:$('binding-account').value, directory:$('binding-directory').value});
+  for (const button of form.querySelectorAll('button')) button.disabled = true;
+  result.textContent = remove ? '正在解绑' : '正在验证连接';
+  try {
+    const data = await api('broker/binding', options);
+    form.reset();
+    $('broker-data').replaceChildren();
+    $('broker-info').textContent = remove ? '已解除绑定' : '已更新，请重新读取';
+    result.textContent = remove ? '已解除绑定' : '已验证账户尾号 ' + data.suffix;
+  } catch (error) { result.textContent = error.message; }
+  finally {
+    form.querySelector('button[type=submit]').disabled = false;
+    await showBindingStatus();
+  }
+}
+$('binding-form').onsubmit = event => { event.preventDefault(); changeBinding(false); };
+$('binding-remove').onclick = () => changeBinding(true);
 $('settings-dialog').onclose = () => { $('deepseek-key').value = ''; };
 
 function renderAnalysis(text){
@@ -1335,15 +1397,19 @@ function drawTradeChart(){
 async function refreshPending(symbol){
   const target = $('pending-orders');
   try {
-    const orders = await api('orders/' + symbol);
+    const status = $('order-status').value;
+    const scope = $('order-scope').value;
+    const list = await api('order-book?status=' + status);
+    if (status !== $('order-status').value || scope !== $('order-scope').value) return;
+    const orders = list.filter(item => scope === 'all' || item.symbol === symbol);
     if (symbol !== $('symbol').value) return;
     if (!orders.length) {
       target.textContent = '暂无挂单';
       return;
     }
     const labels = {open:'等待撮合', filled:'已成交', cancelled:'已撤销', expired:'已失效'};
-    const grid = table([['时间'], ['方向'], ['股数'], ['限价'], ['状态'], ['操作']], orders.map(item => [
-      [timeText(item.stamp)], [item.side === 'buy' ? '买入' : '卖出'], [item.qty], [money(item.limit_cents)],
+    const grid = table([['标的'], ['时间'], ['方向'], ['股数'], ['限价'], ['状态'], ['操作']], orders.map(item => [
+      [item.symbol], [item.stamp.slice(0,19).replace('T',' ')], [item.side === 'buy' ? '买入' : '卖出'], [item.qty], [money(item.limit_cents)],
       [labels[item.status] || item.status], ['—']
     ]));
     orders.forEach((item, index) => {
@@ -1356,13 +1422,40 @@ async function refreshPending(symbol){
         catch (error) { $('message').textContent = error.message; }
         finally { refreshPending(symbol); }
       };
-      grid.tBodies[0].rows[index].cells[5].replaceChildren(button);
+      grid.tBodies[0].rows[index].cells[6].replaceChildren(button);
     });
     target.replaceChildren(grid);
   } catch (error) {
     if (symbol === $('symbol').value) target.textContent = error.message;
   }
 }
+
+for (const id of ['order-scope', 'order-status']){
+  $(id).onchange = () => refreshPending($('symbol').value);
+}
+
+$('broker-refresh').onclick = async () => {
+  const button = $('broker-refresh');
+  const box = $('broker-data');
+  const info = $('broker-info');
+  button.disabled = true;
+  box.replaceChildren();
+  info.textContent = '正在读取本机 MiniQMT';
+  try {
+    const data = await api('broker/snapshot', {method:'POST', headers:{'X-Broker-Access':$('broker-access').value.trim()}});
+    info.textContent = '账户尾号 ' + data.suffix + ' · 总资产 ' + money(data.total) + ' · 可用 ' + money(data.cash)
+      + ' · 查询时间 ' + timeText(data.time);
+    box.append(node('h3', null, '券商持仓'), table([['代码'], ['持有股数'], ['可卖股数'], ['市值']],
+      data.positions.map(item => [[item.code], [item.qty], [item.available], [money(item.value)]])));
+    box.append(node('h3', null, '今日券商委托'), table([['代码'], ['委托数量'], ['成交数量'], ['状态']],
+      data.orders.map(item => [[item.code], [item.qty], [item.filled], [item.status]])));
+  } catch (error) {
+    info.textContent = error.message;
+  } finally {
+    button.disabled = false;
+    $('broker-access').value = '';
+  }
+};
 
 function updateTradeSubmit(){
   const pending = $('order-mode').value === 'pending';
